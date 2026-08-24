@@ -1,0 +1,15 @@
+datasets
+numpy
+packaging
+pandas
+peft
+psutil
+torch
+tqdm
+transformers
+triton
+trl==0.29.1
+unsloth
+unsloth_zoo
+vllm
+wandb
