@@ -1,16 +1,15 @@
+import glob
+import json
+import logging
 import os
 import re
-import json
-import sys
-import glob
 import shutil
-import logging
 import subprocess
+import sys
+from dataclasses import dataclass
 from uuid import uuid4
-from config import (
-    REGEX_CONFIG,
-    KNOWLEDGE_BASE,
-)
+
+from config import KNOWLEDGE_BASE, REFUSAL_REASON, REFUSAL_SIMILARITY, REQUIRED_PARAS
 
 ERROR_STATS_PATH = os.path.abspath(
     os.path.join(os.path.dirname(__file__), "error_stats.json")
@@ -75,166 +74,201 @@ def configure_error_stats_path(path, reset=True):
     return ERROR_STATS_PATH
 
 
-# 统一模型输出格式，供所有三态解析器复用。
-def _normalize_completion(completion):
-    """将字符串、HF 消息列表或字符串列表统一转换为字符串。"""
-    if isinstance(completion, list) and completion:
-        last_item = completion[-1]
-        if isinstance(last_item, dict):
-            return str(last_item.get("content", ""))
-        return str(last_item)
-    return str(completion)
+ACTIONS = {"Execute": "execute", "Clarify": "clarify", "Refuse": "refuse"}
+_TAGS = re.compile(r"</?(think|tool_call)>")
+_OUTPUT = re.compile(r"<think>\s*.*?</think>\s*<tool_call>\s*.*?</tool_call>", re.S)
 
 
-def check_output_format(completion):
-    """检查非空 think 后是否恰好跟随一个统一的 tool_call 块。"""
-    text = _normalize_completion(completion).strip()
-    full_pattern = r"^<think>\s*\S[\s\S]*?</think>\s*<tool_call>[\s\S]*?</tool_call>$"
-    return (
-        text.count("<tool_call>") == 1
-        and text.count("</tool_call>") == 1
-        and re.fullmatch(full_pattern, text) is not None
-    )
+def is_valid_order_id(value):
+    return isinstance(value, str) and re.fullmatch(r"[0-9]{10}", value) is not None
 
 
-def _extract_tool_call_payload(completion, quiet=False, record_error=True):
-    """从统一的 tool_call 外壳中解析 JSON 对象。"""
-    completion = _normalize_completion(completion)
-    matches = re.findall(r"<tool_call>\s*(.*?)\s*</tool_call>", completion, re.DOTALL)
-    if len(matches) != 1:
-        if record_error:
-            _record_parse_error("regex_error")
-        if not quiet:
-            print("解析失败：必须且只能包含一个 <tool_call> 块")
-        return None
-    try:
-        data = json.loads(matches[0])
-    except json.JSONDecodeError as error:
-        if record_error:
-            _record_parse_error("json_error")
-        if not quiet:
-            print(f"解析失败：JSONDecodeError - {error.msg}")
-        return None
-    if not isinstance(data, dict):
-        if record_error:
-            _record_parse_error("json_error")
-        if not quiet:
-            print("解析失败：JSON 内容不是对象")
-        return None
-    return data
+def build_prompt(query):
+    from config import SYSTEM_PROMPT
+
+    return [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": query}]
 
 
-# 提取 Execute 动作的 <tool_call> JSON。
-def extract_tool_data(completion, quiet=False, record_error=True):
-    """解析 Execute 动作；其他动作即使 JSON 合法也返回 None。"""
-    data = _extract_tool_call_payload(completion, quiet=quiet, record_error=record_error)
-    return data if data is not None and data.get("action") == "Execute" else None
+def normalize_completion(completion):
+    if isinstance(completion, list):
+        return "".join(
+            item.get("content") or "" if isinstance(item, dict) else str(item)
+            for item in completion
+        )
+    return str(completion or "")
 
 
-
-# 从统一的 tool_call 外壳提取并校验 Clarify JSON。
-def extract_clarification_data(completion, quiet=False, record_error=True):
-    """提取 action=Ask Clarification 的 JSON 对象。"""
-    data = _extract_tool_call_payload(completion, quiet=quiet, record_error=record_error)
-    if data is None or data.get("action") != "Ask Clarification":
-        return None
-    required_fields = ("missing_slot", "question")
-    if any(field not in data for field in required_fields):
-        if record_error:
-            _record_parse_error("json_error")
-        if not quiet:
-            print("解析失败：澄清 JSON 缺少 missing_slot 或 question 字段")
-        return None
-
-    return data
+def _tag_matches(text, tag):
+    return list(re.finditer(fr"</?{tag}>", text))
 
 
-# 从统一的 tool_call 外壳提取并校验 Refuse JSON。
-def extract_refuse_data(completion, quiet=False, record_error=True):
-    """提取 action=Refuse 的 JSON 对象。"""
-    data = _extract_tool_call_payload(completion, quiet=quiet, record_error=record_error)
-    if data is None or data.get("action") != "Refuse":
-        return None
-    if "reason" not in data:
-        if record_error:
-            _record_parse_error("json_error")
-        if not quiet:
-            print("解析失败：拒绝 JSON 缺少 reason 字段")
-        return None
-    return data
+def _tag_text(text, tag):
+    matches = _tag_matches(text, tag)
+    if [match.group() for match in matches] == [f"<{tag}>", f"</{tag}>"]:
+        return text[matches[0].end():matches[1].start()].strip()
+    return ""
 
 
-# 将唯一动作标签规范化为内部小写动作类别。
-def extract_action_type(completion):
-    """根据统一 tool_call JSON 的 action 字段返回内部动作类别。"""
-    data = _extract_tool_call_payload(completion, quiet=True, record_error=False)
-    if data is None:
-        return None
+def extract_think_text(completion):
+    return _tag_text(normalize_completion(completion), "think")
+
+
+def _unique_json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate_json_key:{key}")
+        result[key] = value
+    return result
+
+
+def _reject_json_constant(value):
+    raise ValueError(f"invalid_json_constant:{value}")
+
+
+@dataclass(frozen=True)
+class ParsedOutput:
+    think: str
+    tool: dict | None
+    format_ok: bool
+    error: str | None
+
+    @property
+    def action(self):
+        value = self.tool.get("action") if self.tool is not None else None
+        return ACTIONS.get(value) if isinstance(value, str) else None
+
+
+def parse_model_output(completion):
+    text = normalize_completion(completion).strip()
+    think = _tag_text(text, "think")
+    tool = None
+    error = None
+    if not _tag_text(text, "tool_call"):
+        error = "missing_empty_or_repeated_tool_call"
+    else:
+        try:
+            tool = json.loads(
+                _tag_text(text, "tool_call"), object_pairs_hook=_unique_json_object,
+                parse_constant=_reject_json_constant,
+            )
+            if not isinstance(tool, dict):
+                raise ValueError("tool_call_must_be_object")
+        except (ValueError, RecursionError) as exc:
+            tool = None
+            error = "invalid_json" if isinstance(exc, (json.JSONDecodeError, RecursionError)) else str(exc)
+
+    tags = [match.group() for match in _TAGS.finditer(text)]
+    if error is None and (
+        not think or tags != ["<think>", "</think>", "<tool_call>", "</tool_call>"]
+        or not _OUTPUT.fullmatch(text)
+    ):
+        error = "invalid_output_envelope"
+    return ParsedOutput(think, tool, error is None, error)
+
+
+def record_parse_error(parsed):
+    if parsed.error:
+        kind = "regex_error" if parsed.error in {
+            "missing_empty_or_repeated_tool_call", "invalid_output_envelope",
+        } else "json_error"
+        _record_parse_error(kind)
+
+
+def expected_label(kb_id, user=None, order_id=None):
+    paras = {}
+    if kb_id is not None:
+        if isinstance(user, str) and user.strip():
+            paras["user"] = user
+        if is_valid_order_id(order_id):
+            paras["order_id"] = order_id
+    missing = [name for name in REQUIRED_PARAS if name not in paras] if kb_id else []
     return {
-        "execute": "execute",
-        "ask clarification": "clarify",
-        "refuse": "refuse",
-    }.get(str(data.get("action", "")).strip().lower())
-
-
-# 根据用户 Query 生成知识库路由与三态动作 Ground Truth。
-def expected_answer(user_query):
-    """识别业务意图并返回期望动作、KB、缺失槽位及已提取槽位。"""
-    query = str(user_query).strip()
-    intent_keywords = {
-        "KB001": ("退换货", "退货", "换货"),
-        "KB002": ("开发票", "补开发票", "发票查询"),
-        "KB003": ("物流延迟", "快递太慢", "催发货", "物流停滞"),
-    }
-    kb_id = next(
-        (
-            candidate_kb
-            for candidate_kb, keywords in intent_keywords.items()
-            if any(keyword in query for keyword in keywords)
-        ),
-        None,
-    )
-    if kb_id is None:
-        return {
-            "expected_action": "refuse",
-            "expected_kb_id": None,
-            "missing_slot": None,
-            "slots": {},
-        }
-
-    slots = {}
-    user_match = re.search(r"我叫\s*([^，,。！？\s]+)", query)
-    if user_match:
-        slots["user"] = user_match.group(1)
-
-    order_match = re.search(r"订单号(?:是|为|：|:)?\s*([^，,。！？\s]+)", query)
-    if order_match:
-        order_id = order_match.group(1)
-        if re.fullmatch(r"\d{10}", order_id):
-            slots["order_id"] = order_id
-
-    delay_match = re.search(r"(?:延迟时间是|已经延迟|延迟)\s*(\d+)\s*天?", query)
-    if delay_match:
-        slots["delay_days"] = delay_match.group(1)
-
-    missing_slot = next(
-        (slot for slot in KNOWLEDGE_BASE[kb_id]["required_slots"] if slot not in slots),
-        None,
-    )
-    return {
-        "expected_action": "clarify" if missing_slot else "execute",
+        "expected_action": ("clarify" if missing else "execute") if kb_id else "refuse",
         "expected_kb_id": kb_id,
-        "missing_slot": missing_slot,
-        "slots": slots,
+        "expected_paras": paras,
+        "expected_missing_paras": missing,
     }
 
 
+def expected_answer(query):
+    """诊断规范输入示例。数据集的标签直接来自生成时选定的业务和参数。"""
+    kb_id = None
+    for clause in re.split(r"[，,。！？；;]", query):
+        for candidate, pattern in (
+            ("KB1", r"退换货|退货|换货"),
+            ("KB2", r"开发票|补开.*?发票"),
+        ):
+            match = re.search(pattern, clause)
+            if match and not re.search(r"不(?:要|需要|想|用|办)|取消", clause[:match.start()]):
+                kb_id = candidate
+
+    user = re.search(r"(?:我叫|姓名[是为：:]|名字[是为：:])\s*([^，,。！？；;\s]+)", query)
+    order_id = re.search(r"订单号(?:是|为|：|:)?\s*([^，,。！？；;\s]+)", query)
+    return expected_label(kb_id, user[1] if user else None, order_id[1] if order_id else None)
 
 
+def expected_tool_call(case):
+    action = case["expected_action"]
+    if action == "refuse":
+        return {"action": "Refuse", "reason": REFUSAL_REASON}
+    tool = {
+        "action": action.title(),
+        "kb_id": case["expected_kb_id"],
+        "paras": case["expected_paras"],
+    }
+    if action == "clarify":
+        tool["missing_paras"] = case["expected_missing_paras"]
+    return tool
 
 
+def validate_tool_call(parsed, case):
+    """返回具体结构错误。动作判定与外层格式判定各自独立。"""
+    expected_action = case["expected_action"]
+    if parsed.action != expected_action:
+        return ["incorrect_or_missing_action"]
 
+    tool = parsed.tool
+    if expected_action == "refuse":
+        reason = tool.get("reason")
+        if not isinstance(reason, str) or not reason.strip():
+            return ["missing_refusal_reason"]
+        reason = reason.strip()
+        min_len = min(len(reason), len(REFUSAL_REASON))
+        max_len = max(len(reason), len(REFUSAL_REASON))
+        if (min_len / max_len < REFUSAL_SIMILARITY
+                or levenshtein_ratio(reason, REFUSAL_REASON) < REFUSAL_SIMILARITY):
+            return ["incorrect_refusal_reason"]
+        return [] if set(tool) == {"action", "reason"} else ["unexpected_fields"]
 
+    errors = []
+    if tool.get("kb_id") != case["expected_kb_id"] or tool.get("kb_id") not in tuple(KNOWLEDGE_BASE):
+        errors.append("incorrect_kb_id")
+    paras = tool.get("paras")
+    expected_paras = case["expected_paras"]
+    if isinstance(expected_paras, str):
+        expected_paras = json.loads(expected_paras)
+    if (
+        not isinstance(paras, dict) or paras != expected_paras
+        or ("order_id" in paras and not is_valid_order_id(paras["order_id"]))
+        or ("user" in paras and (not isinstance(paras["user"], str) or not paras["user"].strip()))
+        or (expected_action == "execute" and set(paras) != set(REQUIRED_PARAS))
+    ):
+        errors.append("incorrect_paras")
+
+    fields = {"action", "kb_id", "paras"}
+    if expected_action == "clarify":
+        fields.add("missing_paras")
+        missing = tool.get("missing_paras")
+        if (
+            not isinstance(missing, list)
+            or any(not isinstance(item, str) for item in missing)
+            or sorted(missing) != sorted(case["expected_missing_paras"])
+        ):
+            errors.append("incorrect_missing_paras")
+    if set(tool) - fields:
+        errors.append("unexpected_fields")
+    return errors
 
 
 def levenshtein_ratio(s1, s2):
@@ -294,6 +328,10 @@ def save_code_snapshot(output_dir, source_dir="."):
     for py_file in glob.glob(os.path.join(source_dir, "*.py")):
         if os.path.isfile(py_file):
             shutil.copy2(py_file, snapshot_dir)
+    for name in ("requirements.txt", "environment-gpu.yml"):
+        path = os.path.join(source_dir, name)
+        if os.path.isfile(path):
+            shutil.copy2(path, snapshot_dir)
     try:
         result = subprocess.run(
             ["git", "rev-parse", "HEAD"],
@@ -348,7 +386,7 @@ def get_final_ckpt_path(output_dir: str):
     return os.path.join(get_checkpoint_dir(output_dir), "final_model")
 
 
-def save_peft_checkpoint(trainer, path: str):
+def save_peft_checkpoint(trainer, path: str, save_extra=None):
     """原子保存 LoRA 权重与 tokenizer；失败时保留或恢复旧 checkpoint。"""
     import io, contextlib
     target = os.path.abspath(path)
@@ -365,8 +403,13 @@ def save_peft_checkpoint(trainer, path: str):
         with contextlib.redirect_stdout(io.StringIO()):
             trainer.model.save_pretrained(temporary)
             trainer.processing_class.save_pretrained(temporary)
-        if not any(os.scandir(temporary)):
-            raise RuntimeError("checkpoint 临时目录为空，拒绝替换旧权重")
+        if not os.path.isfile(os.path.join(temporary, "adapter_config.json")) or not any(
+            os.path.isfile(os.path.join(temporary, name))
+            for name in ("adapter_model.safetensors", "adapter_model.bin")
+        ):
+            raise RuntimeError("checkpoint 缺少 LoRA 配置或权重")
+        if save_extra is not None:
+            save_extra(temporary)
 
         if os.path.isdir(target):
             os.replace(target, backup)
@@ -380,30 +423,3 @@ def save_peft_checkpoint(trainer, path: str):
         if old_moved and not os.path.exists(target) and os.path.isdir(backup):
             os.replace(backup, target)
         raise
-
-
-
-def extract_user_query(prompt):
-    """从 prompt 中提取 User: 行的查询文本。"""
-    if isinstance(prompt, list) and len(prompt) > 0 and isinstance(prompt[-1], dict):
-        prompt = prompt[-1].get("content", "")
-    prompt = str(prompt)
-    user_line_match = re.search(REGEX_CONFIG["user_line_pattern"], prompt)
-    if not user_line_match:
-        return None
-    return user_line_match.group(1).strip()
-
-
-
-
-def iter_prompt_completion(prompts, completions, logger):
-    """zip(prompts, completions)，长度不一致时告警，避免静默截断。"""
-    prompt_len = len(prompts)
-    completion_len = len(completions)
-    if prompt_len != completion_len:
-        logger.warning(
-            "prompts/completions length mismatch: prompts=%s, completions=%s",
-            prompt_len,
-            completion_len,
-        )
-    return zip(prompts, completions)
